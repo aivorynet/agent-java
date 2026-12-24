@@ -2,6 +2,7 @@ package com.aivory.monitor.agent;
 
 import com.aivory.monitor.agent.connection.BackendConnection;
 import com.aivory.monitor.agent.instrumentation.ExceptionInterceptor;
+import com.aivory.monitor.agent.instrumentation.LogAdvice;
 import com.aivory.monitor.agent.breakpoint.BreakpointManager;
 import net.bytebuddy.agent.builder.AgentBuilder;
 import net.bytebuddy.asm.Advice;
@@ -13,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.instrument.Instrumentation;
+import java.util.Map;
 import java.security.ProtectionDomain;
 
 /**
@@ -22,6 +24,11 @@ import java.security.ProtectionDomain;
 public class AIVoryAgent {
 
     private static final Logger LOG = LoggerFactory.getLogger(AIVoryAgent.class);
+
+    /** The version of the agent. */
+    public static final String VERSION = "1.1.0";
+
+    private static final long FLUSH_TIMEOUT_MS = 3000;
 
     private static volatile boolean initialized = false;
     private static AgentConfig config;
@@ -77,12 +84,20 @@ public class AIVoryAgent {
             connection.connect();
 
             // Install bytecode transformers
-            installTransformers(inst);
+            if (config.isCaptureThrown()) {
+                installTransformers(inst);
+            }
+            if (config.isCaptureLogs()) {
+                installLogTransformers(inst);
+            }
+            installUncaughtHandler();
 
             // Register shutdown hook
+            // Errors that end the JVM are sent here, before it stops
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 LOG.info("AIVory Monitor Agent: Shutting down");
                 if (connection != null) {
+                    connection.flush(FLUSH_TIMEOUT_MS);
                     connection.disconnect();
                 }
             }));
@@ -93,6 +108,49 @@ public class AIVoryAgent {
         } catch (Exception e) {
             LOG.error("AIVory Monitor Agent: Failed to initialize", e);
         }
+    }
+
+    /** Reports an exception that the program handles itself. */
+    public static void captureException(Throwable thrown) {
+        captureException(thrown, null);
+    }
+
+    /** Reports an exception with extra data, such as an order number. */
+    public static void captureException(Throwable thrown, Map<String, Object> context) {
+        ErrorReporter.report(thrown, "manual", context);
+    }
+
+    /** Waits until each error is sent. Returns false when the time is over first. */
+    public static boolean flush(long timeoutMs) {
+        return connection == null || connection.flush(timeoutMs);
+    }
+
+    private static void installUncaughtHandler() {
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, thrown) -> {
+            ErrorReporter.report(thrown, "uncaught", Map.of("thread", thread.getName()));
+            if (previous != null) {
+                previous.uncaughtException(thread, thrown);
+            } else if (!(thrown instanceof ThreadDeath)) {
+                // The same text as the JVM prints without a handler
+                System.err.print("Exception in thread \"" + thread.getName() + "\" ");
+                thrown.printStackTrace(System.err);
+            }
+        });
+    }
+
+    /** Sees each error in the log, also in a web application with its own copy of the log library. */
+    private static void installLogTransformers(Instrumentation inst) {
+        new AgentBuilder.Default()
+                .with(AgentBuilder.RedefinitionStrategy.RETRANSFORMATION)
+                .disableClassFormatChanges()
+                .type(ElementMatchers.named("org.apache.logging.log4j.core.config.LoggerConfig"))
+                .transform((builder, type, loader, module, domain) -> builder.visit(Advice.to(LogAdvice.class)
+                        .on(ElementMatchers.named("callAppenders").and(ElementMatchers.takesArguments(1)))))
+                .type(ElementMatchers.named("ch.qos.logback.classic.Logger"))
+                .transform((builder, type, loader, module, domain) -> builder.visit(Advice.to(LogAdvice.class)
+                        .on(ElementMatchers.named("callAppenders").and(ElementMatchers.takesArguments(1)))))
+                .installOn(inst);
     }
 
     private static void installTransformers(Instrumentation inst) {
@@ -154,18 +212,17 @@ public class AIVoryAgent {
 
     private static net.bytebuddy.matcher.ElementMatcher.Junction<TypeDescription> buildTypeMatcher() {
         net.bytebuddy.matcher.ElementMatcher.Junction<TypeDescription> matcher =
-                ElementMatchers.any();
+                ElementMatchers.none();
 
         // Apply include patterns
         for (String pattern : config.getIncludePatterns()) {
             if ("*".equals(pattern)) {
-                // Include all
-                break;
+                return ElementMatchers.any();
             } else if (pattern.endsWith(".*")) {
                 String pkg = pattern.substring(0, pattern.length() - 2);
-                matcher = matcher.and(ElementMatchers.nameStartsWith(pkg));
+                matcher = matcher.or(ElementMatchers.nameStartsWith(pkg));
             } else {
-                matcher = matcher.and(ElementMatchers.named(pattern));
+                matcher = matcher.or(ElementMatchers.named(pattern));
             }
         }
 

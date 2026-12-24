@@ -28,7 +28,7 @@ public class AgentConfig {
     private String backendUrl = "wss://api.aivory.net/ws/agent";
     private String environment = "production";
     private double samplingRate = 1.0;
-    private int maxCaptureDepth = 10;
+    private int maxCaptureDepth = 3;
     private int maxStringLength = 1000;
     private int maxCollectionSize = 100;
     private List<String> includePatterns = new ArrayList<>(Arrays.asList("*"));
@@ -37,6 +37,10 @@ public class AgentConfig {
             "org.slf4j.*", "ch.qos.logback.*", "org.apache.logging.*"
     ));
     private boolean debugEnabled = false;
+    /** Also report exceptions that the program throws and handles itself. */
+    private boolean captureThrown = false;
+    /** Report each log event of level ERROR or higher (Log4j 2 and Logback). */
+    private boolean captureLogs = true;
     private String hostname;
     private String agentId;
 
@@ -122,6 +126,12 @@ public class AgentConfig {
             case "exclude":
                 this.excludePatterns = Arrays.asList(value.split(";"));
                 break;
+            case "capture_thrown":
+                this.captureThrown = Boolean.parseBoolean(value);
+                break;
+            case "capture_logs":
+                this.captureLogs = Boolean.parseBoolean(value);
+                break;
             case "debug":
                 this.debugEnabled = Boolean.parseBoolean(value);
                 break;
@@ -173,6 +183,12 @@ public class AgentConfig {
 
         val = System.getProperty("aivory.exclude");
         if (val != null) excludePatterns = Arrays.asList(val.split(";"));
+
+        val = System.getProperty("aivory.capture.thrown");
+        if (val != null) captureThrown = Boolean.parseBoolean(val);
+
+        val = System.getProperty("aivory.capture.logs");
+        if (val != null) captureLogs = Boolean.parseBoolean(val);
 
         val = System.getProperty("aivory.log.level");
         if (val != null && "DEBUG".equalsIgnoreCase(val)) debugEnabled = true;
@@ -226,6 +242,12 @@ public class AgentConfig {
 
         val = System.getenv("AIVORY_EXCLUDE");
         if (val != null) excludePatterns = Arrays.asList(val.split(";"));
+
+        val = System.getenv("AIVORY_CAPTURE_THROWN");
+        if (val != null) captureThrown = Boolean.parseBoolean(val);
+
+        val = System.getenv("AIVORY_CAPTURE_LOGS");
+        if (val != null) captureLogs = Boolean.parseBoolean(val);
 
         val = System.getenv("AIVORY_DEBUG");
         if (val != null) debugEnabled = Boolean.parseBoolean(val);
@@ -420,6 +442,14 @@ public class AgentConfig {
 
     public List<String> getExcludePatterns() {
         return excludePatterns;
+    }
+
+    public boolean isCaptureThrown() {
+        return captureThrown;
+    }
+
+    public boolean isCaptureLogs() {
+        return captureLogs;
     }
 
     public boolean isDebugEnabled() {

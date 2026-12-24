@@ -33,14 +33,14 @@ public class BackendConnection {
     private static final int HEARTBEAT_INTERVAL_MS = 30000;
     private static final int RECONNECT_BASE_DELAY_MS = 1000;
     private static final int MAX_RECONNECT_DELAY_MS = 60000;
-    private static final int MESSAGE_QUEUE_SIZE = 1000;
+    private static final int MESSAGE_QUEUE_SIZE = 100;
 
     private final AgentConfig config;
     private final BreakpointManager breakpointManager;
     private final Gson gson;
-    private final BlockingQueue<String> messageQueue;
+    private final BlockingQueue<Waiting> messageQueue;
 
-    private AgentWebSocketClient client;
+    private volatile AgentWebSocketClient client;
     private Timer heartbeatTimer;
     private Timer reconnectTimer;
     private Thread senderThread;
@@ -70,6 +70,7 @@ public class BackendConnection {
         try {
             URI serverUri = new URI(config.getBackendUrl());
             client = new AgentWebSocketClient(serverUri);
+            client.setDaemon(true);     // else its threads keep the program alive
             client.connect();
 
             startSenderThread();
@@ -79,6 +80,25 @@ public class BackendConnection {
         } catch (Exception e) {
             LOG.error("Failed to connect to backend", e);
             scheduleReconnect();
+        }
+    }
+
+    /**
+     * Waits until each message is sent. Returns false when the time is over first.
+     */
+    public boolean flush(long timeoutMs) {
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        try {
+            while (!messageQueue.isEmpty() || (client != null && client.isOpen() && client.hasBufferedData())) {
+                if (!shouldReconnect.get() || System.nanoTime() > end) {
+                    return false;
+                }
+                Thread.sleep(10);
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -108,6 +128,10 @@ public class BackendConnection {
      * Sends an exception capture to the backend.
      */
     public void sendException(ExceptionCapture capture) {
+        sendException(capture, new HashMap<>());
+    }
+
+    public void sendException(ExceptionCapture capture, Map<String, Object> context) {
         if (!authenticated.get()) {
             LOG.debug("Not authenticated, queuing exception");
         }
@@ -120,6 +144,10 @@ public class BackendConnection {
         payload.put("local_variables", capture.getLocalVariables());
         payload.put("method_arguments", capture.getMethodArguments());
         payload.put("captured_at", capture.getCapturedAt());
+        if (!capture.getCauses().isEmpty()) {
+            context.put("causes", capture.getCauses());
+        }
+        payload.put("context", context);
         payload.put("agent_id", config.getAgentId());
         payload.put("environment", config.getEnvironment());
         payload.put("runtime", "java");
@@ -195,11 +223,56 @@ public class BackendConnection {
         message.put("payload", payload);
         message.put("timestamp", System.currentTimeMillis());
 
-        String json = gson.toJson(message);
+        com.google.gson.JsonElement tree = gson.toJsonTree(message);
+        String json = gson.toJson("heartbeat".equals(type) ? tree : com.aivory.monitor.agent.capture.Scrubber.json(tree));
 
-        // Queue message for sending
-        if (!messageQueue.offer(json)) {
-            LOG.warn("Message queue full, dropping message of type: {}", type);
+        enqueue(new Waiting(errorKey(type, tree.getAsJsonObject().get("payload")), json));
+    }
+
+    /** A message that waits. The key says which error it is. */
+    static final class Waiting {
+        final String key;
+        final String json;
+
+        Waiting(String key, String json) {
+            this.key = key;
+            this.json = json;
+        }
+    }
+
+    private static String errorKey(String type, com.google.gson.JsonElement payload) {
+        if (!"exception".equals(type) || payload == null || !payload.isJsonObject()) {
+            return type;
+        }
+        com.google.gson.JsonObject error = payload.getAsJsonObject();
+        com.google.gson.JsonElement stack = error.get("stack_trace");
+        String place = "";
+        if (stack != null && stack.isJsonArray() && stack.getAsJsonArray().size() > 0
+                && stack.getAsJsonArray().get(0).isJsonObject()) {
+            com.google.gson.JsonObject top = stack.getAsJsonArray().get(0).getAsJsonObject();
+            place = top.get("class_name") + "|" + top.get("file_path") + "|" + top.get("line_number");
+        }
+        return type + "|" + error.get("exception_type") + "|" + place;
+    }
+
+    /** In a full queue a repeat goes first, so a flood of one error hides no other error. */
+    private synchronized void enqueue(Waiting message) {
+        while (!messageQueue.offer(message)) {
+            Map<String, Integer> seen = new HashMap<>();
+            for (Waiting waiting : messageQueue) {
+                seen.merge(waiting.key, 1, Integer::sum);
+            }
+            if (seen.containsKey(message.key)) {
+                return;
+            }
+            Waiting old = messageQueue.peek();
+            for (Waiting waiting : messageQueue) {
+                if (seen.get(waiting.key) > 1) {
+                    old = waiting;
+                    break;
+                }
+            }
+            messageQueue.remove(old);
         }
     }
 
@@ -209,16 +282,23 @@ public class BackendConnection {
         }
     }
 
-    private void startSenderThread() {
-        stopSenderThread();
+    private synchronized void startSenderThread() {
+        if (senderThread != null) {
+            return;
+        }
 
         senderThread = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 try {
-                    String message = messageQueue.poll(1, TimeUnit.SECONDS);
-                    if (message != null && client != null && client.isOpen()) {
-                        client.send(message);
+                    Waiting message = messageQueue.peek();
+                    AgentWebSocketClient current = client;
+                    if (message == null || !authenticated.get() || current == null || !current.isOpen()) {
+                        Thread.sleep(20);
+                        continue;
                     }
+                    // A message leaves the queue only after it was sent
+                    current.send(message.json);
+                    messageQueue.remove(message);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -245,7 +325,7 @@ public class BackendConnection {
         payload.put("hostname", config.getHostname());
         payload.put("runtime", "java");
         payload.put("runtime_version", System.getProperty("java.version"));
-        payload.put("agent_version", "1.0.2");
+        payload.put("agent_version", com.aivory.monitor.agent.AIVoryAgent.VERSION);
         payload.put("environment", config.getEnvironment());
 
         // Include release context in registration so backend knows agent's version
@@ -342,6 +422,8 @@ public class BackendConnection {
                     break;
                 case "remove_breakpoint":
                     handleRemoveBreakpoint(json);
+                    break;
+                case "heartbeat_ack":
                     break;
                 case "configure":
                     handleConfigure(json);
@@ -461,14 +543,15 @@ public class BackendConnection {
             authenticated.set(false);
             stopHeartbeat();
 
-            if (remote && shouldReconnect.get()) {
+            // "remote" is false when the backend was not reachable, and after a lost network
+            if (this == client && shouldReconnect.get()) {
                 scheduleReconnect();
             }
         }
 
         @Override
         public void onError(Exception ex) {
-            LOG.error("WebSocket error", ex);
+            LOG.warn("WebSocket error: {}", ex.toString());
         }
     }
 }

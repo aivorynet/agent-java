@@ -4,6 +4,24 @@ All notable changes to the AIVory Monitor Java Agent will be documented in this 
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Changed
+- The agent reports uncaught exceptions, error logs (Log4j 2 and Logback) and `AIVoryAgent.captureException(...)`. It no longer reports each exception that a method throws, because programs and libraries throw and handle many. Set `capture_thrown=true` (`AIVORY_CAPTURE_THROWN`) for the old behaviour
+- The default depth for variable capture is 3
+
+### Fixed
+- A program with the agent did not end, because the threads of the WebSocket kept it alive
+- At most 100 reports wait. When more come, repeats of a waiting error go first, so a flood of one error hides no other error
+- The agent connects again when the backend was not reachable at the start or after a lost network
+- Errors wait in a queue until the login is complete, and the JVM waits up to 3 seconds at the end to send them
+- Several `include` patterns work together
+- Frames contain a file path
+
+### Added
+- Secrets are removed before a report leaves the process
+- The causes of an exception, and `AIVoryAgent.flush(...)`
+
 ## [1.0.1] - 2026-02-27
 
 ### Changed

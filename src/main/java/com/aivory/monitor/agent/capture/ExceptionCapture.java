@@ -40,18 +40,50 @@ public class ExceptionCapture {
         this.methodArguments = new LinkedHashMap<>();
     }
 
+    /** The most values that one report may contain. */
+    private static final int MAX_VALUES = 1000;
+    private int valuesLeft = MAX_VALUES;
+    private List<String> causes = new ArrayList<>();
+
+    /** Captures an exception without the variables of the method. */
+    public void capture(Throwable thrown) {
+        this.exceptionType = thrown.getClass().getName();
+        this.message = messageOf(thrown);
+        captureStackTrace(thrown.getStackTrace());
+        captureCauses(thrown);
+        this.fingerprint = calculateFingerprint(exceptionType, thrown.getStackTrace());
+    }
+
+    /** Captures an error in the log that has no exception. */
+    public void captureLog(String text, StackTraceElement[] frames) {
+        this.exceptionType = "LoggedError";
+        this.message = text;
+        captureStackTrace(frames);
+        this.fingerprint = calculateFingerprint(exceptionType, frames);
+    }
+
+    private void captureCauses(Throwable thrown) {
+        Throwable cause = thrown.getCause();
+        for (int i = 0; cause != null && i < 5; i++) {
+            StackTraceElement[] frames = cause.getStackTrace();
+            causes.add(cause.getClass().getName() + ": " + messageOf(cause) + (frames.length > 0 ? " at " + frames[0] : ""));
+            cause = cause.getCause() == cause ? null : cause.getCause();
+        }
+    }
+
+    private static String messageOf(Throwable thrown) {
+        try {
+            return String.valueOf(thrown.getMessage());
+        } catch (Throwable e) {
+            return "<no message>";
+        }
+    }
+
     /**
      * Captures the exception context.
      */
     public void capture(Throwable thrown, Object target, Method method, Object[] args) {
-        this.exceptionType = thrown.getClass().getName();
-        this.message = thrown.getMessage();
-
-        // Capture stack trace
-        captureStackTrace(thrown);
-
-        // Calculate fingerprint for deduplication
-        this.fingerprint = calculateFingerprint(thrown, method);
+        capture(thrown);
 
         // Capture method arguments
         if (args != null) {
@@ -83,8 +115,16 @@ public class ExceptionCapture {
         }
     }
 
-    private void captureStackTrace(Throwable thrown) {
-        StackTraceElement[] elements = thrown.getStackTrace();
+    /** com.shop.Cart$Item in Cart.java gives com/shop/Cart.java */
+    private static String filePath(StackTraceElement element) {
+        if (element.getFileName() == null) {
+            return null;
+        }
+        int dot = element.getClassName().lastIndexOf('.');
+        return dot < 0 ? element.getFileName() : element.getClassName().substring(0, dot + 1).replace('.', '/') + element.getFileName();
+    }
+
+    private void captureStackTrace(StackTraceElement[] elements) {
         int maxFrames = Math.min(elements.length, 50); // Limit stack trace depth
 
         for (int i = 0; i < maxFrames; i++) {
@@ -93,6 +133,7 @@ public class ExceptionCapture {
             frame.setClassName(element.getClassName());
             frame.setMethodName(element.getMethodName());
             frame.setFileName(element.getFileName());
+            frame.setFilePath(filePath(element));
             frame.setLineNumber(element.getLineNumber());
             frame.setNativeMethod(element.isNativeMethod());
 
@@ -174,8 +215,8 @@ public class ExceptionCapture {
             return var;
         }
 
-        // Check depth limit
-        if (depth >= config.getMaxCaptureDepth()) {
+        // Check depth limit. A lazy collection of a framework can run a query, so only the JDK types are read.
+        if (depth >= config.getMaxCaptureDepth() || --valuesLeft < 0 || isOpaque(value)) {
             var.setValue(clazz.getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(value)));
             var.setTruncated(true);
             return var;
@@ -202,6 +243,13 @@ public class ExceptionCapture {
         // Other objects - capture fields
         captureObject(var, value, depth);
         return var;
+    }
+
+    private static boolean isOpaque(Object value) {
+        if (value instanceof Class || value instanceof ClassLoader || value instanceof Thread || value instanceof java.lang.reflect.Member) {
+            return true;
+        }
+        return (value instanceof Collection || value instanceof Map) && !value.getClass().getName().startsWith("java.util.");
     }
 
     private void captureArray(CapturedVariable var, Object array, int depth) {
@@ -302,17 +350,11 @@ public class ExceptionCapture {
         var.setHashCode(Integer.toHexString(System.identityHashCode(obj)));
     }
 
-    private String calculateFingerprint(Throwable thrown, Method method) {
+    private String calculateFingerprint(String type, StackTraceElement[] elements) {
         try {
-            StringBuilder sb = new StringBuilder();
-            sb.append(thrown.getClass().getName());
-            sb.append(":");
-            sb.append(method.getDeclaringClass().getName());
-            sb.append(".");
-            sb.append(method.getName());
+            StringBuilder sb = new StringBuilder(type);
 
             // Add first few stack frames
-            StackTraceElement[] elements = thrown.getStackTrace();
             int frames = Math.min(elements.length, 5);
             for (int i = 0; i < frames; i++) {
                 sb.append(":");
@@ -372,6 +414,10 @@ public class ExceptionCapture {
 
     public String getCapturedAt() {
         return capturedAt;
+    }
+
+    public List<String> getCauses() {
+        return causes;
     }
 
     public List<StackFrameInfo> getStackTrace() {

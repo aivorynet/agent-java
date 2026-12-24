@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "net.aivory"
-version = "1.0.2"
+version = "1.1.0"
 
 java {
     toolchain {
@@ -37,6 +37,8 @@ dependencies {
 
     // Testing
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.1")
+    testRuntimeOnly("org.apache.logging.log4j:log4j-core:2.22.1")
+    testRuntimeOnly("ch.qos.logback:logback-classic:1.4.14")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -65,6 +67,9 @@ tasks.shadowJar {
 
 tasks.test {
     useJUnitPlatform()
+    // The tests start programs with the finished agent
+    dependsOn(tasks.shadowJar)
+    systemProperty("agent.jar", tasks.shadowJar.get().archiveFile.get().asFile.path)
 }
 
 tasks.withType<Javadoc> {
